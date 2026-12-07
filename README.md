@@ -19,6 +19,8 @@ cd web && npm ci && npm run build && cd ..
 
 Open <http://127.0.0.1:8765/>. User workspaces and runtime state are stored locally and are excluded from Git.
 
+For a reverse-proxy subpath deployment such as `https://example.com/kg/`, set `VITE_BASE_PATH=/kg/` when building the frontend; the default build targets the domain root.
+
 ## Model configuration
 
 Local document parsing, indexing, browsing, and lexical search do not require an API key. Graph extraction and LLM answers require a server-side OpenAI-compatible provider configuration. Set these only in the server environment; never commit credentials:
