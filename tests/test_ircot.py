@@ -540,7 +540,7 @@ def test_v4_style_is_part_of_the_cache_key():
 
 def test_v5_uses_the_v4_parser():
     from kgrag.ircot import IRCoT
-    ic = IRCoT(style="v5")
+    ic = IRCoT(llm=FakeLLM([]), style="v5")
     # chain-constrained output parses with the same two-line format
     assert ic.next_queries.__self__ is ic  # sanity
     from kgrag.ircot import _parse_v4
