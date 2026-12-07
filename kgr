@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# run the CLI with the local venv + src layout
+set -euo pipefail
+cd "$(dirname "$0")"
+PYTHONPATH=src exec .venv/bin/python -m kgrag.cli "$@"
