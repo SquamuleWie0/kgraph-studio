@@ -641,7 +641,12 @@ def make_answer_runner(root: Path, planner_factory: Callable[[], Any] | None = N
         if retrieval_strategy == "ircot_graph" and not graph_available:
             fallback_reason = "知识图谱不存在或因资料更新而过期，已回退到文本 IRCoT"
             retrieval_strategy = "ircot"
-        graph_version = metadata.get("graphVersion") if graph_available else None
+        # Older workspaces predate the graph-version manifest.  A content hash
+        # keeps their answers auditable too: the recorded identifier changes
+        # whenever the active graph file changes.
+        graph_version = (metadata.get("graphVersion") or
+                         f"sha256:{hashlib.sha256(graph_path.read_bytes()).hexdigest()[:16]}"
+                         if graph_available else None)
         # Production intentionally runs without a local embedding model.  The
         # old answer path nevertheless selected ``ircot_graph`` which starts
         # with IRCoT's text retriever; on older deployments that caused a
