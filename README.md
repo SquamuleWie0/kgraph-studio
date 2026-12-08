@@ -11,6 +11,26 @@ KGraph Studio 是一个可本地部署的知识图谱构建与图谱增强检索
 
 本仓库是可运行源码发布包，不含用户资料、模型密钥、运行缓存、实验数据集、逐题结果或论文评测材料。图检索已接入业务流程，但其研究效果需要在统一基准与相同条件下另行评估，不能据此推断优于任何基线。
 
+## 源码模块
+
+### 前端：`web/src/`
+
+- `pages/GraphBuilder.tsx`：资料导入、知识图谱构建、版本查看与回滚页面。
+- `pages/RagConsole.tsx`：图增强问答、检索结果、引用、轨迹、token 与费用展示页面。
+- `components/GraphCanvas.tsx`：图谱可视化。
+- `components/PaidTaskPanel.tsx`：模型调用的估算、确认和任务状态展示。
+- `api.ts`、`types.ts`：前后端 API 调用与类型定义。
+
+### 后端：`src/kgrag/`
+
+- `web.py`：FastAPI Web API、登录会话、工作区、检索与任务接口。
+- `web_ingest.py`：TXT、Markdown、HTML、PDF、DOCX、ZIP 和网页资料导入、解析、切分及安全约束。
+- `web_jobs.py`、`web_tasks.py`：后台建图/问答任务、图版本管理、任务确认、恢复，以及 token/费用/调用回执记录。
+- `graph/extract.py`、`graph/build.py`：LLM 实体关系（三元组）抽取和异构知识图谱构建。
+- `graph/ppr.py`、`graph/seed.py`、`graph/relations.py`：图种子生成、关系约束与 Personalized PageRank 图检索。
+- `graph/adaptive.py`：G6 自适应图检索辅助逻辑，包括桥接实体排序、证据确认和冗余抑制。
+- `pipeline.py`、`ircot.py`、`reader.py`：图增强多跳 RAG、IRCoT 检索规划、答案生成、引用核验与回退。
+
 ## 快速开始
 
 需要 Python 3.11+、Node.js/npm，以及 `uv`。
