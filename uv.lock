@@ -350,7 +350,7 @@ wheels = [
 ]
 
 [[package]]
-name = "kgrag"
+name = "kgraph-studio"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
