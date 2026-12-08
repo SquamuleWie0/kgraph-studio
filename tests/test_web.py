@@ -1,5 +1,6 @@
 import io
 import json
+import asyncio
 import threading
 import time
 import zipfile
@@ -9,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from kgrag import web_ingest
+from kgrag import web
 from kgrag.web_ingest import _PublicRedirect, fetch_webpage, parse_document, parse_upload
 from kgrag.web_jobs import (diff_versions, list_versions, make_answer_runner,
                             make_graph_runner, rollback_version, _workspace as resolve_job_workspace)
@@ -439,6 +441,18 @@ def test_graph_snapshot_returns_connected_subgraph(tmp_path):
     assert all(node["type"] == "entity" for node in result["nodes"])
 
 
+def test_stale_graph_is_rejected_by_graph_read_api(tmp_path):
+    from fastapi import HTTPException
+
+    (tmp_path / "index").mkdir()
+    (tmp_path / "index" / "graph.json").write_text(json.dumps({"adjacency": {}}), encoding="utf-8")
+    (tmp_path / "workspace.json").write_text(json.dumps({"graphStale": True}), encoding="utf-8")
+
+    with pytest.raises(HTTPException) as error:
+        web._load_graph(tmp_path)
+    assert error.value.status_code == 409
+
+
 def test_graph_snapshot_without_search_returns_bounded_evidenced_overview(tmp_path):
     (tmp_path / "corpus").mkdir()
     (tmp_path / "index").mkdir()
@@ -786,6 +800,58 @@ def test_graph_create_waits_for_cancelling_runner_to_stop(tmp_path):
         store.create("build_graph", {"workspace": "library"}, {}, dedupe_key="build_graph:library")
 
 
+def test_web_task_routes_are_scoped_to_the_request_owner(tmp_path, monkeypatch):
+    from fastapi import HTTPException
+
+    store = TaskStore(tmp_path)
+    monkeypatch.setattr(web, "task_store", store)
+    alice_task = store.create("test", {}, {}, owner="alice")
+    store.create("test", {}, {}, owner="bob")
+    token = web._request_user.set("alice")
+    try:
+        assert [item["id"] for item in web.tasks()] == [alice_task["id"]]
+        assert web.task(alice_task["id"])["owner"] == "alice"
+    finally:
+        web._request_user.reset(token)
+
+    token = web._request_user.set("bob")
+    try:
+        assert len(web.tasks()) == 1
+        for operation in (
+            lambda: web.task(alice_task["id"]),
+            lambda: web.task_events(alice_task["id"]),
+            lambda: web.confirm_task(alice_task["id"], web.ConfirmRequest(token="bad")),
+            lambda: web.resume_task(alice_task["id"]),
+            lambda: web.cancel_task(alice_task["id"]),
+        ):
+            with pytest.raises(HTTPException) as error:
+                operation()
+            assert error.value.status_code == 404
+        assert store.load(alice_task["id"])["state"] == "proposed"
+    finally:
+        web._request_user.reset(token)
+
+
+def test_upload_reader_enforces_file_count_and_aggregate_size(monkeypatch):
+    from starlette.datastructures import UploadFile as StarletteUploadFile
+    from fastapi import HTTPException
+
+    monkeypatch.setattr(web, "MAX_UPLOAD_BYTES", 5)
+    monkeypatch.setattr(web, "MAX_UPLOAD_FILES", 2)
+
+    def upload(name, content):
+        return StarletteUploadFile(filename=name, file=io.BytesIO(content))
+
+    result = asyncio.run(web._read_uploads([upload("a.txt", b"123"), upload("b.txt", b"45")]))
+    assert [data for _, data in result] == [b"123", b"45"]
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(web._read_uploads([upload("a.txt", b"123"), upload("b.txt", b"456")]))
+    assert error.value.status_code == 413
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(web._read_uploads([upload("a", b""), upload("b", b""), upload("c", b"")]))
+    assert error.value.status_code == 413
+
+
 def test_graph_estimate_uses_size_limit_deduplicates_and_reuses_old_cache(tmp_path, monkeypatch):
     import hashlib
     from kgrag.web_jobs import graph_estimate, _extraction_batches
@@ -977,6 +1043,41 @@ def test_graph_runner_creates_version_usage_events_and_rollback(tmp_path, monkey
     assert any(version["id"] == "manual-v2" for version in list_versions(workspace))
 
 
+def test_graph_runner_does_not_activate_if_corpus_changes_during_build(tmp_path, monkeypatch):
+    workspace = _workspace(tmp_path)
+
+    class FakeLLM:
+        model = "fake-graph"
+        calls = 0
+        failed = 0
+        in_tokens = 0
+        out_tokens = 0
+        cost = 0.0
+        batch_ids = []
+
+        def complete_json(self, *args, **kwargs):
+            passages = json.loads(args[0].split("资料 JSON:\n", 1)[1])
+            return {"items": [{"id": row["id"], "triples": []} for row in passages]}
+
+    def fake_build(chunks, paragraphs, extract, output, model, extract_version):
+        output.write_text(json.dumps({"adjacency": {}}), encoding="utf-8")
+        with Path(paragraphs).open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"pid": "p2", "title": "New", "sentences": ["New fact."]}) + "\n")
+        return {"nodes": 0, "edges": 0}
+
+    from pathlib import Path
+    monkeypatch.setattr("kgrag.graph.build.build", fake_build)
+    runner = make_graph_runner(tmp_path, llm_factory=FakeLLM)
+
+    with pytest.raises(RuntimeError, match="workspace documents changed"):
+        runner({"id": "1234567890-abcdef12", "payload": {"workspace": workspace.name}},
+               lambda *args, **kwargs: None)
+
+    assert not (workspace / "index" / "graph.json").exists()
+    metadata = json.loads((workspace / "workspace.json").read_text(encoding="utf-8"))
+    assert metadata["graphStale"] is True
+
+
 def test_graph_runner_preserves_usage_snapshot_when_receipts_are_missing(tmp_path, monkeypatch):
     import hashlib
 
@@ -1100,3 +1201,150 @@ def test_answer_runner_returns_answer_citations_trace_usage_and_events(tmp_path,
     assert result["usage"]["planner"]["calls"] == 2
     assert result["usage"]["reader"]["batchIds"] == ["reader-batch"]
     assert [event for event, _ in events] == ["planning_started", "retrieval_complete", "reader_started"]
+
+
+def test_answer_runner_uses_graph_assisted_ircot_when_graph_is_available(tmp_path, monkeypatch):
+    workspace = _workspace(tmp_path)
+    (workspace / "index" / "graph.json").write_text(json.dumps({"adjacency": {}}), encoding="utf-8")
+    metadata = json.loads((workspace / "workspace.json").read_text(encoding="utf-8"))
+    metadata["graphVersion"] = "v1"
+    (workspace / "workspace.json").write_text(json.dumps(metadata), encoding="utf-8")
+    planner_llm = SimpleNamespace(model="fake-planner", calls=1, failed=0, in_tokens=10,
+                                  out_tokens=4, cost=0.0, batch_ids=[])
+    seen = {}
+
+    class FakePipe:
+        _last_plan_trace_by_config = {"ircot_graph": [{"round": 1, "query": "Ada"}]}
+        _last_graph_round_trace = [{"round": 1, "textPids": ["p1"],
+                                    "graphCandidatePids": ["p2"], "graphAddedPids": ["p2"]}]
+        _ircot_by_style = {"ircot": SimpleNamespace(llm=planner_llm)}
+
+        def candidates(self, question, want):
+            seen["want"] = want
+            return {"ircot_graph": ["c1"]}
+
+    monkeypatch.setattr("kgrag.cli._load", lambda cfg, **kwargs: (
+        [{"chunk_id": "c1", "pid": "p1", "title": "Ada", "text": "Ada worked in London.", "offset": 0}],
+        ["c1"], None, {"c1": "Ada worked in London."}, {"c1": "p1"}))
+    monkeypatch.setattr("kgrag.cli._paths", lambda cfg: {"paragraphs": workspace / "corpus" / "paragraphs.jsonl"})
+    monkeypatch.setattr("kgrag.cli._make_pipeline", lambda *args, **kwargs: FakePipe())
+
+    class FakeReaderLLM:
+        model = "fake-reader"
+        calls = 1
+        failed = 0
+        in_tokens = 10
+        out_tokens = 2
+        cost = 0.0
+        batch_ids = []
+
+        def complete(self, prompt, **kwargs):
+            return "[1] Ada worked in London." if prompt.startswith("Passages:") else "London"
+
+    runner = make_answer_runner(tmp_path, reader_factory=FakeReaderLLM)
+    result = runner({"payload": {"workspace": workspace.name, "question": "Where did Ada work?"}},
+                    lambda *args, **kwargs: None)
+
+    assert seen["want"] == {"ircot_graph"}
+    assert result["graphRetrieval"]["enabled"] is True
+    assert result["graphRetrieval"]["graphVersion"] == "v1"
+    assert result["graphRetrieval"]["rounds"][0]["graphAddedPids"] == ["p2"]
+
+
+def test_uploaded_documents_build_graph_and_answer_through_graph_retrieval(tmp_path, monkeypatch):
+    from kgrag.web import create_user_workspace
+
+    monkeypatch.setattr("kgrag.web.USER_DATA_ROOT", tmp_path)
+    monkeypatch.setenv("KG_WEB_DISABLE_DENSE", "1")
+    created = create_user_workspace(WorkspaceCreateRequest(
+        name="Ada collaboration",
+        documents=[UploadDocument(
+            name="research.md",
+            text=("# Ada\nAda worked with Grace Hopper.\n\n"
+                  "# Grace Hopper\nGrace Hopper's residence was New York City."),
+        )],
+    ))
+    workspace = tmp_path / created["id"]
+
+    class FakeExtractorLLM:
+        model = "fake-extractor"
+        calls = 0
+        failed = 0
+        in_tokens = 0
+        out_tokens = 0
+        cost = 0.0
+        batch_ids = []
+        last_request = {"status": "ok", "attempts": 1, "prompt_tokens": 0,
+                        "completion_tokens": 0, "cost_usd": 0.0}
+
+        def complete_json(self, prompt, **kwargs):
+            passages = json.loads(prompt.split("资料 JSON:\n", 1)[1])
+            items = []
+            for row in passages:
+                text = row["text"]
+                triples = []
+                if "Ada worked with Grace Hopper" in text:
+                    triples = [["Ada", "worked with", "Grace Hopper"]]
+                elif "residence was New York City" in text:
+                    triples = [["Grace Hopper", "residence", "New York City"]]
+                items.append({"id": row["id"], "triples": triples})
+            self.calls += 1
+            return {"items": items}
+
+    manifest = make_graph_runner(tmp_path, llm_factory=FakeExtractorLLM)(
+        {"id": "integration-graph", "payload": {"workspace": created["id"]}},
+        lambda *args, **kwargs: None,
+    )
+    assert manifest["stats"]["labelled_triples"] == 2
+    assert json.loads((workspace / "index" / "graph.json").read_text(encoding="utf-8"))["relations"]
+
+    class FakePlannerLLM:
+        model = "fake-planner"
+        calls = 0
+        failed = 0
+        in_tokens = 0
+        out_tokens = 0
+        cost = 0.0
+        batch_ids = []
+
+        def complete(self, prompt, **kwargs):
+            self.calls += 1
+            return "DONE"
+
+    class FakeReaderLLM:
+        model = "fake-reader"
+        calls = 0
+        failed = 0
+        in_tokens = 0
+        out_tokens = 0
+        cost = 0.0
+        batch_ids = []
+
+        def complete(self, prompt, **kwargs):
+            self.calls += 1
+            return ("[1] Grace Hopper's residence was New York City."
+                    if prompt.startswith("Passages:") else "New York City")
+
+    result = make_answer_runner(
+        tmp_path, planner_factory=FakePlannerLLM, reader_factory=FakeReaderLLM,
+    )({"payload": {"workspace": created["id"],
+                   "question": "What is the residence of Ada's collaborator?",
+                   "retrievalStrategy": "ircot_graph"}}, lambda *args, **kwargs: None)
+
+    assert result["answer"] == "New York City"
+    assert result["graphRetrieval"]["enabled"] is True
+    assert result["graphRetrieval"]["graphVersion"] == manifest["id"]
+    assert result["graphRetrieval"]["rounds"]
+    assert result["citations"][0]["pid"] == "u001-p0002"
+
+
+def test_appending_documents_marks_existing_graph_stale(tmp_path, monkeypatch):
+    workspace = _workspace(tmp_path)
+    (workspace / "index" / "graph.json").write_text(json.dumps({"adjacency": {}}), encoding="utf-8")
+    monkeypatch.setattr("kgrag.web._rebuild_local_indexes", lambda root: None)
+
+    result = web.append_documents(workspace, [UploadDocument(name="new.md", text="New facts here.")])
+
+    assert result["hasGraph"] is False
+    assert result["graphStale"] is True
+    assert json.loads((workspace / "index" / "graph.json").read_text(encoding="utf-8")) == {"adjacency": {}}

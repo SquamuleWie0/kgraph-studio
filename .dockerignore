@@ -1,0 +1,13 @@
+.git
+.venv
+.cache
+data*
+logs
+results
+tests
+多跳问答汇报
+web/node_modules
+web/src
+web/dist/assets/*.map
+__pycache__
+*.pyc

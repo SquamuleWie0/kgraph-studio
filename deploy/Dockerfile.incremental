@@ -1,0 +1,7 @@
+FROM kg-graphrag:offline-demo
+
+USER root
+COPY src /app/src
+COPY web/dist /app/web/dist
+RUN chown -R appuser:appuser /app/src /app/web/dist
+USER appuser

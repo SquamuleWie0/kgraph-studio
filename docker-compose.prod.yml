@@ -1,0 +1,28 @@
+services:
+  kg-graphrag:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: kg-graphrag
+    restart: unless-stopped
+    expose:
+      - "8765"
+    volumes:
+      - /var/lib/kg-graphrag/data_user:/app/data_user_kg
+      - /var/lib/kg-graphrag/cache:/app/.cache
+    environment:
+      KG_WEB_DEPLOYMENT: production
+      KG_WEB_DISABLE_DENSE: "1"
+    env_file:
+      - /etc/kg-graphrag/models.env
+    networks:
+      - kg-web
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/api/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+networks:
+  kg-web:
+    name: kg-web

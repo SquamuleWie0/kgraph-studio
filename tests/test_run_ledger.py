@@ -40,3 +40,18 @@ def test_run_ledger_does_not_append_duplicate_terminal_event(tmp_path, monkeypat
     cli._record_unterminated_run(RuntimeError("failure"))
 
     assert len(path.read_text(encoding="utf-8").splitlines()) == 2
+
+
+def test_candidate_trace_preserves_rank_and_pid_mapping():
+    trace = cli._serialize_candidate_trace(
+        {"ppr": ["chunk-b", "chunk-a"], "text": []},
+        {"chunk-a": "pid-a", "chunk-b": "pid-b"},
+    )
+
+    assert trace == {
+        "ppr": [
+            {"rank": 1, "chunk_id": "chunk-b", "pid": "pid-b"},
+            {"rank": 2, "chunk_id": "chunk-a", "pid": "pid-a"},
+        ],
+        "text": [],
+    }

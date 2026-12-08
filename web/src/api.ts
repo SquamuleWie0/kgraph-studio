@@ -64,8 +64,8 @@ export const api = {
   proposeGraph: (workspace: string) => getJson<WebTask>('/api/tasks/graph', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ workspace }),
   }),
-  proposeAnswer: (workspace: string, question: string) => getJson<WebTask>('/api/tasks/answer', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ workspace, question }),
+  proposeAnswer: (workspace: string, question: string, retrievalStrategy = 'auto') => getJson<WebTask>('/api/tasks/answer', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ workspace, question, retrievalStrategy }),
   }),
   task: (id: string) => getJson<WebTask>(`/api/tasks/${encodeURIComponent(id)}`),
   taskEvents: (id: string) => getJson<TaskEvent[]>(`/api/tasks/${encodeURIComponent(id)}/events`),

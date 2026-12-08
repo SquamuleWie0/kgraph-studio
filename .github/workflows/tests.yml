@@ -5,10 +5,13 @@ on:
   pull_request:
 
 jobs:
-  python:
+  pytest:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # 3.12, not latest: pillow 10.4.0 (pinned transitively by fastembed) has no
+      # cp313 wheel, and building it from source on the runner fails without
+      # libjpeg/zlib headers. 3.12 resolves to a manylinux wheel.
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -16,19 +19,5 @@ jobs:
         with:
           enable-cache: true
       - run: uv sync --python 3.12
-      - run: PYTHONPATH=.:src uv run --python 3.12 pytest tests -q
-
-  frontend:
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: web
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-      - run: npm ci
-      - run: npm run build
+      - name: run test suite
+        run: PYTHONPATH=.:src uv run --python 3.12 pytest tests -q

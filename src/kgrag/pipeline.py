@@ -28,7 +28,7 @@ from .router import GRAPH_ARM, IRCOT_ARM, choose
 GRAPH_CONFIGS = {"ppr", "hybrid+ppr", "hybrid+ppr2", "hybrid+ppr+rerank",
                  "ppr_dual", "hybrid+ppr_dual", "ppr_dual_fill",
                  "hybrid+ppr_w2", "hybrid+ppr_dual_w2",
-                 "ppr_iter", "ppr_iter_fill"}
+                 "ppr_iter", "ppr_iter_fill", "g6_adaptive", "ircot_graph"}
 RERANK_CONFIGS = {"hybrid+rerank", "hybrid+ppr+rerank", "hybrid+decompose+rerank"}
 
 # Every name `candidates()` can produce, plus the two arms the CLI builds itself
@@ -91,6 +91,7 @@ class Pipeline:
         self.last_stop_k: int | None = None
         # set by _graph_candidates: did the two-sided walk find both anchors?
         self._dual_fired = False
+        self._last_graph_round_trace: list[dict[str, object]] = []
         if graph:
             from .graph import build as graph_build
             from .graph import ppr as ppr_mod
@@ -167,6 +168,7 @@ class Pipeline:
         cfg = self.cfg
         want = set(want)
         self._last_plan_trace_by_config = {}
+        self._last_adaptive_trace = {}
         self.last_route = None
         self.last_stop_k = None
         pool = cfg.retrieval.recall_pool
@@ -560,6 +562,7 @@ class Pipeline:
         # slot, while plain ircot+ppr re-fuses everything at equal weight and can
         # push a real hit out of the context entirely.
         graph_rounds = "ircot_graph" in want
+        self._last_graph_round_trace = []
         path_name = next((name for name in (
             "ircot_path", "ircot_path_fuse", "ircot_path_dualquery", "ircot_softgraph")
             if name in want), None)
@@ -585,13 +588,22 @@ class Pipeline:
                 if len(out) >= k:
                     break
             if graph_rounds:
+                base_pids = list(dict.fromkeys(self.chunk_to_pid[c] for c in out))
                 extra = self._round_graph_expand([self.chunk_to_pid[c] for c in out],
                                                  families, gseen, budget=1)
+                added_pids: list[str] = []
                 for pid in extra:
                     gseen.add(pid)
                     for cid in self.para_chunks.get(pid, [])[:1]:
                         if cid not in out:
                             out.append(cid)
+                            added_pids.append(pid)
+                self._last_graph_round_trace.append({
+                    "round": len(self._last_graph_round_trace) + 1,
+                    "textPids": base_pids,
+                    "graphCandidatePids": list(extra),
+                    "graphAddedPids": added_pids,
+                })
             return out
 
         def describe(cid: str, for_style: str) -> tuple[str, str]:
@@ -779,12 +791,76 @@ class Pipeline:
         if want & {"ppr_iter", "ppr_iter_fill"}:
             out.update(self._iterative(qtext, seeds, idxs, scores, fused_ids,
                                        base=out.get("ppr_dual_fill", ppr_chunks)))
+        if "g6_adaptive" in want:
+            out["g6_adaptive"] = self._adaptive_candidates(
+                qtext, seeds, idxs, scores, fused_ids,
+                base=out.get("ppr_dual_fill", ppr_chunks))
         if self.reranker is not None:
             blend = out["hybrid+ppr"]
             head = blend[: cfg.retrieval.rerank_input]
             rr = self.reranker.rerank(qtext, head, [self.chunk_text[c] for c in head])
             out["hybrid+ppr+rerank"] = [cid for cid, _ in rr] + blend[cfg.retrieval.rerank_input:]
         return out
+
+    def _adaptive_candidates(self, qtext: str, seeds: dict[str, float], idxs, scores,
+                             fused_ids: list[str], base: list[str]) -> list[str]:
+        """G6: degree-aware bridges, lexical passage confirmation, adaptive merge."""
+        from .graph.adaptive import adaptive_merge, bridge_scores
+        if not len(scores):
+            return list(base)
+        order = np.argsort(-scores)[:self.cfg.graph.adaptive_top_paras]
+        ranked_pids = [self.ppr_idx.nodes[int(idxs[i])][2:] for i in order]
+        from .graph.adaptive import tokens as adaptive_tokens
+        q_tokens = adaptive_tokens(qtext)
+        phrases: list[str] = []
+        degree: dict[str, int] = {}
+        for i in order:
+            node_i = int(idxs[i])
+            for nb in self.ppr_idx.neighbors(node_i):
+                name = self.ppr_idx.nodes[int(nb)]
+                if not name.startswith("q:"):
+                    continue
+                phrase = name[2:]
+                if (name in seeds or adaptive_tokens(phrase).issubset(q_tokens)
+                        or phrase not in self._title_pids
+                        or self._title_pids[phrase] in ranked_pids):
+                    continue
+                degree[phrase] = len(self.phrase_pids.get(phrase, []))
+                phrases.append(phrase)
+        energy = {}
+        dist = self.ppr_idx.distribution(seeds)
+        if dist is not None:
+            for phrase in degree:
+                node = "q:" + phrase
+                if node in self.ppr_idx.index:
+                    energy[phrase] = float(dist[self.ppr_idx.index[node]])
+        bridge_ranked = bridge_scores(
+            phrases, degree, energy, self.cfg.graph.adaptive_max_bridges)
+        bridges = [p for p, _ in bridge_ranked]
+        seeds2 = dict(seeds)
+        for phrase in bridges:
+            seeds2["q:" + phrase] = max(seeds2.get("q:" + phrase, 0.0), 0.5)
+        idxs2, scores2 = self.ppr_idx.run(seeds2) if bridges else (np.array([]), np.array([]))
+        round2 = self._ppr_top(idxs2, scores2) if bridges else []
+        novel_round2 = [cid for cid in round2 if cid not in base]
+        stop_reason = ("no_bridge" if not bridges else
+                       "no_novel_candidate" if not novel_round2 else "max_rounds")
+        bridge_by_pid = {pid: [p for p in bridges if pid in self.phrase_pids.get(p, [])]
+                         for pid in ranked_pids + [self.chunk_to_pid[c] for c in round2]}
+        merged, trace = adaptive_merge(
+            base, round2, self.chunk_text, bridge_by_pid, qtext,
+            top_k=self.cfg.retrieval.recall_pool,
+            graph_weight=self.cfg.graph.adaptive_graph_weight,
+            redundancy_penalty=self.cfg.graph.adaptive_redundancy_penalty)
+        self._last_adaptive_trace = {
+            "bridges": bridges, "round2_count": len(round2),
+            "bridge_scores": [{"phrase": p, "score": s,
+                               "degree": degree.get(p, 0),
+                               "ppr_energy": energy.get(p, 0.0)}
+                              for p, s in bridge_ranked],
+            "novel_round2_count": len(novel_round2), "stop_reason": stop_reason,
+            "lexical_confirmation": "passage_phrase_overlap", **trace}
+        return merged
 
     def _bridge_phrases(self, qtext: str, seeds: dict[str, float],
                         idxs, scores, top_paras: int = 5,

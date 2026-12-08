@@ -38,7 +38,8 @@ class TaskStore:
             raise ValueError("invalid task id")
 
     def create(self, kind: str, payload: dict[str, Any], estimate: dict[str, Any],
-               auto_run_free: bool = False, dedupe_key: str = "") -> dict[str, Any]:
+               auto_run_free: bool = False, dedupe_key: str = "",
+               owner: str = "local") -> dict[str, Any]:
         with self._lock:
             if dedupe_key:
                 active = {"proposed", "queued", "running", "interrupted"}
@@ -56,7 +57,8 @@ class TaskStore:
             state = "queued" if auto_run_free and no_paid_calls else "proposed"
             task = {
                 "id": task_id, "kind": kind, "state": state, "payload": payload,
-                "estimate": estimate, "confirmationToken": secrets.token_hex(3).upper(),
+                "estimate": estimate, "owner": owner,
+                "confirmationToken": secrets.token_hex(3).upper(),
                 "createdAt": time.time(), "updatedAt": time.time(), "progress": 0,
             }
             if dedupe_key:
@@ -87,11 +89,14 @@ class TaskStore:
         with self._lock, self._events(task_id).open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(row, ensure_ascii=False) + "\n")
 
-    def list(self) -> list[dict[str, Any]]:
+    def list(self, owner: str | None = None) -> list[dict[str, Any]]:
         tasks = []
         for path in self.root.glob("*.json"):
             try:
-                tasks.append(json.loads(path.read_text(encoding="utf-8")))
+                task = json.loads(path.read_text(encoding="utf-8"))
+                if (owner is None or task.get("owner") == owner or
+                        (owner == "local" and "owner" not in task)):
+                    tasks.append(task)
             except (OSError, json.JSONDecodeError):
                 continue
         return sorted(tasks, key=lambda item: item.get("createdAt", 0), reverse=True)

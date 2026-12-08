@@ -240,6 +240,17 @@ def _check_planner_budget(cfg: Config) -> None:
             "--planner-max-tokens >= 800; smaller budgets produced null content")
 
 
+def _serialize_candidate_trace(candidates: dict[str, list[str]],
+                              chunk_to_pid: dict[str, str]) -> dict[str, list[dict]]:
+    """Persist final ordered candidates; raw retrieval scores aren't exposed by Pipeline."""
+    return {
+        arm: [{"rank": rank, "chunk_id": chunk_id,
+               "pid": chunk_to_pid.get(chunk_id)}
+              for rank, chunk_id in enumerate(ranked, start=1)]
+        for arm, ranked in candidates.items()
+    }
+
+
 def cmd_eval(args: argparse.Namespace) -> None:
     cfg = _defaults(args)
     _check_planner_budget(cfg)
@@ -284,10 +295,13 @@ def cmd_eval(args: argparse.Namespace) -> None:
 
     rows: dict[str, dict] = {}
     latencies: list[float] = []
-    per_question: dict[str, dict] | None = {} if args.save_per_question else None
+    save_trace = getattr(args, "save_candidate_trace", False)
+    per_question: dict[str, dict] | None = (
+        {} if args.save_per_question or save_trace else None)
     planner_audit = {"calls": 0, "status_counts": {}, "degraded_questions": 0,
                      "fallbacks": 0}
-    recall_ks = (2, 5, 10, 15)
+    # Full retrieval panel used for prospective GraphRAG comparisons.
+    recall_ks = (1, 2, 5, 10, 15, 20)
 
     for index, q in enumerate(questions, start=1):
         qtext = q["question"]
@@ -334,6 +348,8 @@ def cmd_eval(args: argparse.Namespace) -> None:
             if per_question is not None:
                 qid = q.get("qid", q.get("id"))
                 record = per_question.setdefault(qid, {"type": q["type"], "configs": {}})
+                if name == "g6_adaptive" and getattr(pipe, "_last_adaptive_trace", {}):
+                    record.setdefault("graph_retrieval_trace", {})[name] = pipe._last_adaptive_trace
                 if name in current_plan_traces:
                     record.setdefault("graph_plan_trace", {})[name] = current_plan_traces[name]
                     trace = current_plan_traces[name]
@@ -357,6 +373,9 @@ def cmd_eval(args: argparse.Namespace) -> None:
                         f"recall_any@{k}": float(soft > 0),
                     })
                 record["configs"][name] = config_metrics
+                if save_trace:
+                    record.setdefault("candidate_trace", {})[name] = _serialize_candidate_trace(
+                        {name: lst}, chunk_to_pid)[name]
 
         # One durable record per question. This is usable even if the process
         # is interrupted before the aggregate result is written.
@@ -367,6 +386,9 @@ def cmd_eval(args: argparse.Namespace) -> None:
             "hop": q.get("type"), "degraded": question_degraded,
             "configs": completed.get("configs", {}),
             "planner_audit": completed.get("graph_planner_audit", {}),
+            "graph_retrieval_trace": completed.get("graph_retrieval_trace", {}),
+            **({"candidate_trace": completed.get("candidate_trace", {})}
+               if save_trace else {}),
         })
         print(f"progress {index}/{len(questions)} qid={q.get('qid', q.get('id'))} "
               f"hop={q.get('type')} degraded={question_degraded}", flush=True)
@@ -374,8 +396,8 @@ def cmd_eval(args: argparse.Namespace) -> None:
     mean = lambda xs: sum(xs) / max(1, len(xs))
     print(f"\nquestions={len(questions)}  paragraphs={len(set(chunk_to_pid.values()))}  chunks={len(ids)}")
     print("metric: soft = |top_k ∩ gold| / |gold| (HippoRAG 官方口径)；all = 全部命中；any = 至少一跳")
-    header = (f"{'config':16s} {'R@2':>6s} {'R@5':>6s} {'R@10':>6s} "
-              f"{'R@15':>6s} {'all@15':>6s} {'any@15':>6s} {'MRR':>6s}")
+    header = (f"{'config':16s} " + " ".join(f"R@{k:>2}" for k in recall_ks)
+              + f" {'all@15':>6s} {'any@15':>6s} {'MRR':>6s}")
     print(header)
     print("-" * len(header))
     for name in configs:
@@ -383,11 +405,9 @@ def cmd_eval(args: argparse.Namespace) -> None:
         if not r:
             print(f"{name:16s}  (skipped)")
             continue
-        print(
-            f"{name:16s} {mean(r['soft@2']):6.3f} {mean(r['soft@5']):6.3f} "
-            f"{mean(r['soft@10']):6.3f} {mean(r['soft@15']):6.3f} "
-            f"{mean(r['all@15']):6.3f} {mean(r['any@15']):6.3f} {mean(r['mrr']):6.3f}"
-        )
+        values = " ".join(f"{mean(r[f'soft@{k}']):6.3f}" for k in recall_ks)
+        print(f"{name:16s} {values} {mean(r['all@15']):6.3f} "
+              f"{mean(r['any@15']):6.3f} {mean(r['mrr']):6.3f}")
 
     if pipe.route_note():
         print(pipe.route_note())
@@ -1615,6 +1635,8 @@ def main() -> None:
 
     e = sub.add_parser("eval", parents=[common], help="run the retrieval table (E0/E1)")
     add_eval_args(e)
+    e.add_argument("--save-candidate-trace", action="store_true",
+                   help="persist ordered chunk/PID candidates per arm; current pipeline does not expose raw scores")
     e.set_defaults(configs="dense,bm25,hybrid,hybrid+rerank", func=cmd_eval)
 
     a = sub.add_parser("answer", parents=[common], help="E2: retrieval -> context -> reader -> EM/F1")

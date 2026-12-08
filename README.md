@@ -1,52 +1,48 @@
 # KGraph Studio
 
-KGraph Studio brings two workflows into one web application:
+KGraph Studio 是一个可本地部署的知识图谱构建与图谱增强检索系统，提供两个 Web 入口：
 
-1. **Knowledge Graph Builder** — upload documents, build a traceable graph, and manage immutable graph versions.
-2. **Heterogeneous GraphRAG** — search a workspace and ask multi-hop questions with source citations and task logs.
+- `/kg-builder`：导入文档、解析与索引、调用 LLM 抽取实体关系、生成可版本化知识图谱。
+- `/hetero-rag`：运行 Dense、BM25、Hybrid、PPR 检索，以及纯文本或图增强的多跳问答，返回答案、引用、检索轨迹和调用用量。
 
-The two workflows currently share one FastAPI service, workspace model, ingestion pipeline, task queue, and authentication layer. They are modules of one product, not separate deployments yet.
+## 功能边界
 
-## Run locally
+系统将资料、图谱版本、任务状态和模型调用记录关联起来。资料更新后，旧图会被标记为过期；图增强回答会记录所使用的图版本、候选段落与回退信息。在线建图和问答均需先确认任务，模型密钥只从服务端环境读取。
 
-Requirements: Python 3.11+, Node.js 20+, and `uv`.
+本仓库是可运行源码发布包，不含用户资料、模型密钥、运行缓存、实验数据集、逐题结果或论文评测材料。图检索已接入业务流程，但其研究效果需要在统一基准与相同条件下另行评估，不能据此推断优于任何基线。
+
+## 快速开始
+
+需要 Python 3.11+、Node.js/npm，以及 `uv`。
 
 ```bash
 uv sync
-cd web && npm ci && npm run build && cd ..
+cd web && npm install && npm run build && cd ..
+PYTHONPATH=src .venv/bin/python -m pytest -q
 ./kgr web --host 127.0.0.1 --port 8765
 ```
 
-Open <http://127.0.0.1:8765/>. User workspaces and runtime state are stored locally and are excluded from Git.
+打开 `http://127.0.0.1:8765/kg-builder` 创建知识图谱，或打开 `http://127.0.0.1:8765/hetero-rag` 使用检索与问答。
 
-For a reverse-proxy subpath deployment such as `https://example.com/kg/`, set `VITE_BASE_PATH=/kg/` when building the frontend; the default build targets the domain root.
-
-## Model configuration
-
-Local document parsing, indexing, browsing, and lexical search do not require an API key. Graph extraction and LLM answers require a server-side OpenAI-compatible provider configuration. Set these only in the server environment; never commit credentials:
+本地资料检索不需要在线模型。若要使用 LLM 建图或问答，在服务端设置 OpenAI 兼容接口：
 
 ```bash
-export KG_LLM_BASE_URL="https://openrouter.ai/api/v1"
-export KG_LLM_MODEL="your-model-id"
-export KG_LLM_API_KEY="your-secret"
-export KG_AUTH_USER="your-user"
-export KG_AUTH_PASSWORD="use-a-long-random-password"
-export KG_AUTH_SECRET="use-a-different-long-random-secret"
+export KG_LLM_BASE_URL='https://your-provider.example/v1'
+export KG_LLM_MODEL='your-model'
+export KG_LLM_API_KEY='your-server-side-key'
 ```
 
-Remote calls require explicit task confirmation. Health status may show the configured model but does not imply that the model has been called or verified.
+不要将密钥写入仓库、浏览器配置、任务记录或提交历史。
 
-## Verify
+## 核验
 
 ```bash
-PYTHONPATH=src .venv/bin/pytest -q
+PYTHONPATH=src .venv/bin/python -m pytest -q
 cd web && npm run build
 ```
 
-See [`docs/WEB_SYSTEMS.md`](docs/WEB_SYSTEMS.md) for workflow, API, logging, upload limits, and current algorithm boundaries.
+详细运行、验收与安全边界见 [docs/WEB_SYSTEMS.md](docs/WEB_SYSTEMS.md)。软著源码交接说明见 [docs/SOFTWARE_COPYRIGHT_HANDOFF.md](docs/SOFTWARE_COPYRIGHT_HANDOFF.md)。
 
-## Research boundary
+## License
 
-This repository contains the reusable application and retrieval engine only. Benchmark datasets, user uploads, caches, per-question experiment outputs, API receipts, and paper artifacts are intentionally not included. The full research and benchmark-history repository remains `kg-graphrag`.
-
-The current end-to-end answer path uses IRCoT v3 with dense/BM25 retrieval. Graph/PPR retrieval is also available as a separate retrieval option; the current end-to-end answer score must not be represented as evidence of a GraphRAG algorithm gain.
+MIT，见 [LICENSE](LICENSE)。

@@ -77,6 +77,10 @@ class GraphConfig:
     ppr_iters: int = 50
     ppr_energy_cut: float = 0.10   # keep nodes above 10% of max energy
     paragraph_seed_weight: float = 0.05
+    adaptive_max_bridges: int = 3
+    adaptive_graph_weight: float = 1.0
+    adaptive_redundancy_penalty: float = 0.15
+    adaptive_top_paras: int = 5
 
 
 @dataclass

@@ -210,7 +210,7 @@ class OpenRouterBatch:
             messages = ([{"role": "system", "content": item["system"]}]
                         if item.get("system") else [])
             messages.append({"role": "user", "content": item["prompt"]})
-            bodies.append({
+            body = {
                 "custom_id": f"request-{index}",
                 "body": {
                     "model": self.submit_model,
@@ -218,7 +218,11 @@ class OpenRouterBatch:
                     "temperature": item.get("temperature", 0.0),
                     "max_tokens": item.get("max_tokens", 512),
                 },
-            })
+            }
+            for parameter in ("reasoning_effort", "reasoning"):
+                if item.get(parameter) is not None:
+                    body["body"][parameter] = item[parameter]
+            bodies.append(body)
         return self._hash(bodies, self.submit_model)
 
     def _save_state(self, path: Path, data: dict) -> None:
@@ -599,7 +603,7 @@ class OpenRouterBatch:
             messages = ([{"role": "system", "content": item["system"]}]
                         if item.get("system") else [])
             messages.append({"role": "user", "content": item["prompt"]})
-            bodies.append({
+            body = {
                 "custom_id": f"request-{len(bodies)}",
                 "body": {
                     # Keep the per-row model required by OpenRouter's
@@ -611,7 +615,11 @@ class OpenRouterBatch:
                     "temperature": item.get("temperature", 0.0),
                     "max_tokens": item.get("max_tokens", 512),
                 },
-            })
+            }
+            for parameter in ("reasoning_effort", "reasoning"):
+                if item.get(parameter) is not None:
+                    body["body"][parameter] = item[parameter]
+            bodies.append(body)
 
         request_hash = self._hash(bodies, self.submit_model)
         request_hashes = [self._hash([request], self.submit_model) for request in requests]

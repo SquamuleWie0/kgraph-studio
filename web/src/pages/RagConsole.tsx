@@ -31,6 +31,7 @@ export function RagConsole() {
   const [workspaces, setWorkspaces] = useState<Workspace[]>([])
   const [workspace, setWorkspace] = useState('')
   const [strategy, setStrategy] = useState('bm25')
+  const [answerStrategy, setAnswerStrategy] = useState('auto')
   const [topK, setTopK] = useState(8)
   const [query, setQuery] = useState('')
   const [response, setResponse] = useState<SearchResponse>()
@@ -251,9 +252,16 @@ export function RagConsole() {
             <Sparkles size={24} />
             <strong>生成多跳答案</strong>
             <p>Planner 逐轮决定下一步搜索内容，TSFB Reader 根据 top-15 证据生成答案。开始前会展示模型与费用确认。</p>
+            <label className="answer-retrieval-choice">答案检索方式
+              <select value={answerStrategy} onChange={(event) => setAnswerStrategy(event.target.value)}>
+                <option value="auto">自动选择（有可用图时启用图增强）</option>
+                <option value="ircot">纯文本 IRCoT</option>
+                <option value="ircot_graph" disabled={!current?.hasGraph}>图增强 IRCoT{!current?.hasGraph ? '（图谱未就绪）' : ''}</option>
+              </select>
+            </label>
             <button className="paid-action" disabled={taskBusy || !workspace || query.trim().length < 2} onClick={async () => {
               setTaskBusy(true); setError('')
-              try { const next = await api.proposeAnswer(workspace, query.trim()); setTask(next); setEvents(await api.taskEvents(next.id)); setToken('') }
+              try { const next = await api.proposeAnswer(workspace, query.trim(), answerStrategy); setTask(next); setEvents(await api.taskEvents(next.id)); setToken('') }
               catch (reason) { setError(reason instanceof Error ? reason.message : '无法创建回答任务') }
               finally { setTaskBusy(false) }
             }}><Sparkles size={15} />生成 IRCoT v3 答案</button>
@@ -274,7 +282,10 @@ export function RagConsole() {
 
       {task?.state === 'completed' && <section className="answer-detail">
         <div><span className="section-kicker">引用证据</span>{(task.result as AnswerResult)?.citationAudit && <p className={`citation-audit ${(task.result as AnswerResult).citationAudit?.valid ? 'valid' : 'invalid'}`}>{(task.result as AnswerResult).citationAudit?.valid ? '引用片段均能对应检索证据' : `有 ${(task.result as AnswerResult).citationAudit?.unmatched.length} 条引用无法自动对应证据，请人工核对`}</p>}{(task.result as AnswerResult)?.citations?.map((citation) => <article key={`${citation.number}-${citation.pid}`}><b>[{citation.number}] {citation.title}</b><small className="result-source">{citation.source || libraryDocs.find((item) => item.pid === citation.pid)?.source || '来源文件未记录'} · 段落 {citation.pid}</small><p>{citation.text}</p></article>)}</div>
-        <div><span className="section-kicker">规划轨迹</span><pre>{JSON.stringify((task.result as AnswerResult)?.plannerTrace ?? [], null, 2)}</pre></div>
+        <div><span className="section-kicker">图检索轨迹 · {(task.result as AnswerResult)?.graphRetrieval?.strategy ?? 'unknown'}</span>
+          {(task.result as AnswerResult)?.graphRetrieval?.fallbackReason && <p>{(task.result as AnswerResult).graphRetrieval?.fallbackReason}</p>}
+          <pre>{JSON.stringify((task.result as AnswerResult)?.graphRetrieval?.rounds ?? [], null, 2)}</pre>
+          <span className="section-kicker">Planner 规划轨迹</span><pre>{JSON.stringify((task.result as AnswerResult)?.plannerTrace ?? [], null, 2)}</pre></div>
       </section>}
 
       <details className="experiment-tools">

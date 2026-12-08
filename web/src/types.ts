@@ -8,6 +8,7 @@ export type Workspace = {
   hasDense: boolean
   hasBm25: boolean
   hasGraph: boolean
+  graphStale?: boolean
   graphSizeMb: number
   extractedChunks: number
   updatedAt: number | null
@@ -153,6 +154,14 @@ export type AnswerResult = {
   quotes: string[]
   citations: Array<{ number: number; pid: string; title: string; source?: string; text: string; chunkIds: string[] }>
   plannerTrace: Array<Record<string, unknown>>
+  graphRetrieval?: {
+    requestedStrategy: string
+    strategy: string
+    enabled: boolean
+    graphVersion?: string | null
+    fallbackReason?: string | null
+    rounds: Array<{ round: number; textPids: string[]; graphCandidatePids: string[]; graphAddedPids: string[] }>
+  }
   citationAudit?: { matched: number; unmatched: string[]; valid: boolean }
   usage: { planner: Usage; reader: Usage }
 }

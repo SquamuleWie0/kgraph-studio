@@ -29,6 +29,7 @@ def test_graph_arms_are_registered_where_the_pipeline_can_see_them():
     # IRCoT_CONFIGS. Identical numbers under two names is the symptom.
     assert "ircot+ppr" in GRAPH_CONFIGS
     assert "ircot_path" in GRAPH_CONFIGS
+    assert "ircot_graph" in GRAPH_CONFIGS
     assert "ircot_path" in IRCoT_CONFIGS
     assert IRCoT_CONFIGS <= KNOWN_CONFIGS
     assert GRAPH_CONFIGS <= KNOWN_CONFIGS
@@ -540,7 +541,7 @@ def test_v4_style_is_part_of_the_cache_key():
 
 def test_v5_uses_the_v4_parser():
     from kgrag.ircot import IRCoT
-    ic = IRCoT(llm=FakeLLM([]), style="v5")
+    ic = IRCoT(style="v5")
     # chain-constrained output parses with the same two-line format
     assert ic.next_queries.__self__ is ic  # sanity
     from kgrag.ircot import _parse_v4

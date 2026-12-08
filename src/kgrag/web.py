@@ -25,9 +25,9 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .config import DEFAULT
-from .web_ingest import fetch_webpage, parse_upload
+from .web_ingest import MAX_ARCHIVE, MAX_FILE, fetch_webpage, parse_upload
 from .web_jobs import (answer_estimate, diff_versions, graph_estimate, list_versions,
-                       make_answer_runner, make_graph_runner, rollback_version)
+                       make_answer_runner, make_graph_runner, rollback_version, workspace_lock)
 from .web_tasks import TaskStore
 
 
@@ -36,6 +36,8 @@ WEB_DIST = ROOT / "web" / "dist"
 USER_DATA_ROOT = Path(os.getenv("KG_USER_DATA_ROOT", str(ROOT / "data_user_kg"))).resolve()
 LOCAL_RETRIEVAL = {"dense", "bm25", "hybrid", "ppr", "ppr_dual", "ppr_dual_fill",
                    "hybrid+ppr", "hybrid+ppr_dual"}
+MAX_UPLOAD_FILES = 20
+MAX_UPLOAD_BYTES = MAX_ARCHIVE
 
 app = FastAPI(title="KGraph Studio", version="0.1.0")
 task_store = TaskStore(ROOT / ".cache" / "web_tasks")
@@ -173,7 +175,8 @@ def workspace_summary(root: Path) -> dict[str, Any]:
         "chunks": int(stats.get("chunks", 0) or 0),
         "hasDense": (root / "index" / "dense.npz").exists(),
         "hasBm25": (root / "index" / "bm25.pkl").exists(),
-        "hasGraph": graph.exists(),
+        "hasGraph": graph.exists() and not metadata.get("graphStale", False),
+        "graphStale": bool(graph.exists() and metadata.get("graphStale", False)),
         "graphSizeMb": round(graph.stat().st_size / 1_048_576, 1) if graph.exists() else 0,
         "extractedChunks": _jsonl_count(extract),
         "updatedAt": _file_stamp([graph, extract, root / "index" / "dense.npz"]),
@@ -213,6 +216,14 @@ def _load_graph(root: Path) -> dict[str, Any]:
     path = root / "index" / "graph.json"
     if not path.exists():
         raise HTTPException(404, "this workspace has no graph index")
+    metadata_path = root / "workspace.json"
+    if metadata_path.exists():
+        try:
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise HTTPException(409, "workspace metadata is unreadable; graph use is disabled") from exc
+        if metadata.get("graphStale", False):
+            raise HTTPException(409, "the graph index is stale; rebuild it before use")
     return _graph_data(str(path), path.stat().st_mtime)
 
 
@@ -449,6 +460,7 @@ class GraphTaskRequest(BaseModel):
 class AnswerTaskRequest(BaseModel):
     workspace: str
     question: str = Field(min_length=2, max_length=4000)
+    retrievalStrategy: str = Field(default="auto", pattern="^(auto|ircot|ircot_graph)$")
 
 
 class ConfirmRequest(BaseModel):
@@ -571,6 +583,11 @@ def _rebuild_local_indexes(root: Path) -> None:
 
 
 def append_documents(root: Path, documents: list[UploadDocument]) -> dict[str, Any]:
+    with workspace_lock(root):
+        return _append_documents(root, documents)
+
+
+def _append_documents(root: Path, documents: list[UploadDocument]) -> dict[str, Any]:
     if not documents:
         raise HTTPException(400, "no readable documents were supplied")
     paragraphs_path = root / "corpus" / "paragraphs.jsonl"
@@ -602,6 +619,8 @@ def append_documents(root: Path, documents: list[UploadDocument]) -> dict[str, A
     _rebuild_local_indexes(root)
     metadata["documents"] = document_offset + len(documents)
     metadata["updatedAt"] = time.time()
+    if (root / "index" / "graph.json").exists():
+        metadata["graphStale"] = True
     metadata_path.write_text(json.dumps(metadata, ensure_ascii=False), encoding="utf-8")
     stats = {"questions": 0, "paragraphs": len(old_paragraphs) + len(rows),
              "chunks": _jsonl_count(chunks_path)}
@@ -634,7 +653,10 @@ def _search(request: SearchRequest) -> dict[str, Any]:
     if request.strategy not in LOCAL_RETRIEVAL:
         raise HTTPException(400, "only local retrieval strategies are available in the web console")
     root = _workspace(request.workspace)
-    if "ppr" in request.strategy and not (root / "index" / "graph.json").exists():
+    metadata_path = root / "workspace.json"
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8")) if metadata_path.exists() else {}
+    graph_available = (root / "index" / "graph.json").exists() and not metadata.get("graphStale", False)
+    if "ppr" in request.strategy and not graph_available:
         raise HTTPException(400, "the selected workspace has no graph index")
     dense_path = root / "index" / "dense.npz"
     sparse_only = (os.getenv("KG_WEB_DISABLE_DENSE", "").casefold() in {"1", "true", "yes"}
@@ -917,8 +939,8 @@ def delete_workspace(name: str, confirm: bool = Query(default=False)):
 async def upload_workspace(name: str = Form(...), files: list[UploadFile] = File(...)):
     documents: list[UploadDocument] = []
     try:
-        for upload in files:
-            for row in parse_upload(upload.filename or "document", await upload.read()):
+        for upload, data in await _read_uploads(files):
+            for row in parse_upload(upload.filename or "document", data):
                 if row["text"].strip():
                     documents.append(UploadDocument(**row))
     except (ValueError, OSError) as exc:
@@ -934,13 +956,30 @@ async def append_uploads(name: str, files: list[UploadFile] = File(...)):
     root = _require_user_workspace(name)
     documents: list[UploadDocument] = []
     try:
-        for upload in files:
-            for row in parse_upload(upload.filename or "document", await upload.read()):
+        for upload, data in await _read_uploads(files):
+            for row in parse_upload(upload.filename or "document", data):
                 if row["text"].strip():
                     documents.append(UploadDocument(**row))
     except (ValueError, OSError) as exc:
         raise HTTPException(400, str(exc)) from exc
     return await run_in_threadpool(append_documents, root, documents)
+
+
+async def _read_uploads(files: list[UploadFile]) -> list[tuple[UploadFile, bytes]]:
+    if len(files) > MAX_UPLOAD_FILES:
+        raise HTTPException(413, f"at most {MAX_UPLOAD_FILES} files may be uploaded at once")
+    uploads: list[tuple[UploadFile, bytes]] = []
+    total = 0
+    for upload in files:
+        per_file_limit = MAX_ARCHIVE if (upload.filename or "").lower().endswith(".zip") else MAX_FILE
+        data = await upload.read(min(per_file_limit, MAX_UPLOAD_BYTES - total) + 1)
+        if len(data) > per_file_limit:
+            raise HTTPException(413, "file exceeds its allowed upload size")
+        total += len(data)
+        if total > MAX_UPLOAD_BYTES:
+            raise HTTPException(413, "combined upload size exceeds 100 MiB")
+        uploads.append((upload, data))
+    return uploads
 
 
 @app.post("/api/workspaces/{name}/url")
@@ -983,7 +1022,8 @@ def propose_graph_task(request: GraphTaskRequest):
     estimate = graph_estimate(root)
     try:
         return task_store.create("build_graph", {"workspace": root.name}, estimate,
-                                 auto_run_free=True, dedupe_key=f"build_graph:{root.name}")
+                                 auto_run_free=True, dedupe_key=f"build_graph:{root.name}",
+                                 owner=_request_user.get())
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
 
@@ -992,34 +1032,40 @@ def propose_graph_task(request: GraphTaskRequest):
 def propose_answer_task(request: AnswerTaskRequest):
     root = _workspace(request.workspace)
     estimate = answer_estimate(request.question)
-    return task_store.create("answer", {"workspace": root.name, "question": request.question},
-                             estimate, auto_run_free=True)
+    return task_store.create("answer", {"workspace": root.name, "question": request.question,
+                                         "retrievalStrategy": request.retrievalStrategy},
+                             estimate, auto_run_free=True, owner=_request_user.get())
 
 
 @app.get("/api/tasks")
 def tasks():
-    return task_store.list()
+    return task_store.list(owner=_request_user.get())
+
+
+def _owned_task(task_id: str) -> dict[str, Any]:
+    try:
+        task = task_store.load(task_id)
+    except (ValueError, OSError, json.JSONDecodeError):
+        raise HTTPException(404, "task not found")
+    if task.get("owner") != _request_user.get():
+        raise HTTPException(404, "task not found")
+    return task
 
 
 @app.get("/api/tasks/{task_id}")
 def task(task_id: str):
-    try:
-        return task_store.load(task_id)
-    except (ValueError, OSError, json.JSONDecodeError):
-        raise HTTPException(404, "task not found")
+    return _owned_task(task_id)
 
 
 @app.get("/api/tasks/{task_id}/events")
 def task_events(task_id: str):
-    try:
-        task_store.load(task_id)
-    except (ValueError, OSError, json.JSONDecodeError):
-        raise HTTPException(404, "task not found")
+    _owned_task(task_id)
     return task_store.events(task_id)
 
 
 @app.post("/api/tasks/{task_id}/confirm")
 def confirm_task(task_id: str, request: ConfirmRequest):
+    _owned_task(task_id)
     try:
         return task_store.confirm(task_id, request.token)
     except (ValueError, OSError, json.JSONDecodeError) as exc:
@@ -1028,6 +1074,7 @@ def confirm_task(task_id: str, request: ConfirmRequest):
 
 @app.post("/api/tasks/{task_id}/resume")
 def resume_task(task_id: str):
+    _owned_task(task_id)
     try:
         return task_store.resume(task_id)
     except (ValueError, OSError, json.JSONDecodeError) as exc:
@@ -1036,6 +1083,7 @@ def resume_task(task_id: str):
 
 @app.post("/api/tasks/{task_id}/cancel")
 def cancel_task(task_id: str):
+    _owned_task(task_id)
     try:
         return task_store.cancel(task_id)
     except (ValueError, OSError, json.JSONDecodeError) as exc:

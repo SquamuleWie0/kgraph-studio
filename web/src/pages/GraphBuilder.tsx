@@ -310,7 +310,7 @@ export function GraphBuilder() {
               </button>
             </div>
           </div>
-          {!current?.hasGraph && <div className="graph-empty-state"><Network size={38} /><strong>资料已上传，可以开始检索</strong><p>当前资料库还没有生成知识图谱。你可以直接到“智能问答”查找原文；生成图谱需要在线模型分析，当前不会自动调用或产生费用。</p></div>}
+          {!current?.hasGraph && <div className="graph-empty-state"><Network size={38} /><strong>{current?.graphStale ? '资料已更新，需要重新生成图谱' : '资料已上传，可以开始检索'}</strong><p>{current?.graphStale ? '当前图谱与资料库内容不一致，系统已停用旧图检索。重新建图完成后会恢复图检索和图谱浏览。' : '当前资料库还没有生成知识图谱。你可以直接到“智能问答”查找原文；生成图谱需要在线模型分析，当前不会自动调用或产生费用。'}</p></div>}
           {current?.hasGraph && loading && <div className="stage-message"><RefreshCw className="spin" />正在装载知识关系</div>}
           {!loading && error && <div className="stage-message error"><CircleAlert />{error}</div>}
           {current?.hasGraph && !loading && !error && graph && !graph.nodes.length && <div className="graph-empty-state">

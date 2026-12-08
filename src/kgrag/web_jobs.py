@@ -26,6 +26,14 @@ OPENROUTER_URL = "https://openrouter.ai/api/v1"
 GRAPH_MODEL = ""
 PLANNER_MODEL = ""
 READER_MODEL = ""
+_workspace_locks_guard = threading.Lock()
+_workspace_locks: dict[str, threading.RLock] = {}
+
+
+def workspace_lock(workspace: Path) -> threading.RLock:
+    key = str(workspace.resolve())
+    with _workspace_locks_guard:
+        return _workspace_locks.setdefault(key, threading.RLock())
 
 
 def _remote_credentials_available() -> bool:
@@ -98,6 +106,20 @@ def _sha256(path: Path) -> str:
     with path.open("rb") as handle:
         for block in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(block)
+    return digest.hexdigest()
+
+
+def _corpus_fingerprint(workspace: Path) -> str:
+    digest = hashlib.sha256()
+    for relative in ("corpus/paragraphs.jsonl", "index/chunks.jsonl"):
+        path = workspace / relative
+        digest.update(relative.encode("utf-8"))
+        if path.exists():
+            with path.open("rb") as handle:
+                for block in iter(lambda: handle.read(1024 * 1024), b""):
+                    digest.update(block)
+        else:
+            digest.update(b"<missing>")
     return digest.hexdigest()
 
 
@@ -419,6 +441,7 @@ def make_graph_runner(root: Path, llm_factory: Callable[[], Any] | None = None,
         metadata = json.loads(metadata_path.read_text(encoding="utf-8")) if metadata_path.exists() else {}
         if metadata.get("source") != "user":
             raise ValueError("benchmark workspaces are read-only")
+        corpus_fingerprint = _corpus_fingerprint(workspace)
         chunks = _rows(workspace / "index" / "chunks.jsonl")
         if not chunks:
             raise ValueError("workspace contains no retrieval chunks")
@@ -536,6 +559,9 @@ def make_graph_runner(root: Path, llm_factory: Callable[[], Any] | None = None,
             categories = json.dumps(extractor.error_summary(), sort_keys=True)
             raise RuntimeError(f"{extractor.failed} extraction calls failed; categories={categories}")
 
+        if _corpus_fingerprint(workspace) != corpus_fingerprint:
+            raise RuntimeError("workspace documents changed during graph extraction; graph was not activated")
+
         from .graph import build as graph_build
         version = _version_id()
         version_dir = workspace / "versions" / version
@@ -572,7 +598,20 @@ def make_graph_runner(root: Path, llm_factory: Callable[[], Any] | None = None,
                     "taskId": task_id, "usageSnapshot": str(usage_path), "usage": usage}
         (version_dir / "manifest.json").write_text(
             json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-        _activate(workspace, version)
+        with workspace_lock(workspace):
+            if _corpus_fingerprint(workspace) != corpus_fingerprint:
+                latest = json.loads(metadata_path.read_text(encoding="utf-8")) if metadata_path.exists() else {}
+                latest["graphStale"] = True
+                if metadata_path.exists():
+                    metadata_path.write_text(json.dumps(latest, ensure_ascii=False), encoding="utf-8")
+                raise RuntimeError("workspace documents changed before graph activation; graph was not activated")
+            _activate(workspace, version)
+            if metadata_path.exists():
+                metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+                metadata["graphStale"] = False
+                metadata["graphVersion"] = version
+                metadata["graphCorpusUpdatedAt"] = metadata.get("updatedAt")
+                metadata_path.write_text(json.dumps(metadata, ensure_ascii=False), encoding="utf-8")
         if on_activate is not None:
             on_activate()
         progress("graph_activated", progress=98, version=version)
@@ -587,6 +626,22 @@ def make_answer_runner(root: Path, planner_factory: Callable[[], Any] | None = N
             raise ValueError("未配置远程模型凭据；当前处于离线模式，任务未执行")
         workspace = _workspace(root, task["payload"]["workspace"])
         question = str(task["payload"]["question"])
+        requested_strategy = str(task.get("payload", {}).get("retrievalStrategy", "auto"))
+        if requested_strategy not in {"auto", "ircot", "ircot_graph"}:
+            raise ValueError("unsupported answer retrieval strategy")
+        metadata_path = workspace / "workspace.json"
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8")) if metadata_path.exists() else {}
+        graph_path = workspace / "index" / "graph.json"
+        corpus_fingerprint = _corpus_fingerprint(workspace)
+        graph_available = graph_path.exists() and not metadata.get("graphStale", False)
+        retrieval_strategy = requested_strategy
+        if retrieval_strategy == "auto":
+            retrieval_strategy = "ircot_graph" if graph_available else "ircot"
+        fallback_reason = None
+        if retrieval_strategy == "ircot_graph" and not graph_available:
+            fallback_reason = "知识图谱不存在或因资料更新而过期，已回退到文本 IRCoT"
+            retrieval_strategy = "ircot"
+        graph_version = metadata.get("graphVersion") if graph_available else None
         cfg = copy.deepcopy(DEFAULT)
         cfg.data_dir = str(workspace)
         cfg.retrieval.ircot_prompt = "v3"
@@ -606,13 +661,24 @@ def make_answer_runner(root: Path, planner_factory: Callable[[], Any] | None = N
             # Pipeline has no public injection point; this hook is used only by
             # zero-cost tests and creates the engine before retrieval.
             cfg._web_planner_factory = planner_factory  # type: ignore[attr-defined]
-        pipe = _make_pipeline(cfg, {"ircot"}, no_rerank=True, chunks=chunks, ids=ids,
+        pipe = _make_pipeline(cfg, {retrieval_strategy}, no_rerank=True, chunks=chunks, ids=ids,
                               mat=matrix, chunk_text=chunk_text,
                               chunk_to_pid=chunk_to_pid, titles=titles)
         progress("planning_started", progress=5)
-        ranked = pipe.candidates(question, {"ircot"})["ircot"]
-        trace = list(getattr(pipe, "_last_plan_trace_by_config", {}).get("ircot", []))
-        progress("retrieval_complete", progress=50, plannerSteps=len(trace), candidates=len(ranked))
+        ranked = pipe.candidates(question, {retrieval_strategy})[retrieval_strategy]
+        if _corpus_fingerprint(workspace) != corpus_fingerprint:
+            raise RuntimeError("workspace documents changed during retrieval; retry the question against the updated library")
+        trace = list(getattr(pipe, "_last_plan_trace_by_config", {}).get(retrieval_strategy, []))
+        graph_round_trace = list(getattr(pipe, "_last_graph_round_trace", []))
+        graph_retrieval = {"requestedStrategy": requested_strategy,
+                           "strategy": retrieval_strategy,
+                           "enabled": retrieval_strategy == "ircot_graph",
+                           "graphVersion": graph_version,
+                           "fallbackReason": fallback_reason,
+                           "rounds": graph_round_trace}
+        progress("retrieval_complete", progress=50, plannerSteps=len(trace), candidates=len(ranked),
+                 retrievalStrategy=retrieval_strategy,
+                 graphAddedPassages=sum(len(row.get("graphAddedPids", [])) for row in graph_round_trace))
 
         from . import context as context_mod
         offsets = {chunk["chunk_id"]: chunk.get("offset", 0) for chunk in chunks}
@@ -666,6 +732,7 @@ def make_answer_runner(root: Path, planner_factory: Callable[[], Any] | None = N
         return {"answer": answer, "answerOrigin": answer_origin,
                 "quotes": reader.quotes_for(question, context),
                 "citations": citations, "plannerTrace": trace,
+                "graphRetrieval": graph_retrieval,
                 "citationAudit": {"matched": len(support.facts),
                                   "unmatched": support.unmatched_quotes,
                                   "valid": not support.unmatched_quotes},

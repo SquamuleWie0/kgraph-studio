@@ -65,6 +65,17 @@ def test_unordered_results_and_paid_subset_replay(tmp_path, monkeypatch):
     assert all("test-secret" not in p.read_text() for p in tmp_path.glob("*.json"))
 
 
+def test_reasoning_effort_is_submitted_and_part_of_resume_identity(tmp_path, monkeypatch):
+    obj = client(tmp_path)
+    spec = {"prompt": "extract triples", "reasoning_effort": "low", "max_tokens": 4096}
+    calls = wire(monkeypatch, obj, [response(0, '{"triples": []}')])
+    assert obj.complete_many([spec]) == ['{"triples": []}']
+    body = calls[0][2]["requests"][0]["body"]
+    assert body["reasoning_effort"] == "low"
+    assert body["max_tokens"] == 4096
+    assert obj._request_batch_hash([spec]) != obj._request_batch_hash([{"prompt": "extract triples", "max_tokens": 4096}])
+
+
 def test_completed_batch_fetches_separate_results_collection(tmp_path, monkeypatch):
     obj = client(tmp_path)
     calls = []
