@@ -160,7 +160,7 @@ export type AnswerResult = {
     enabled: boolean
     graphVersion?: string | null
     fallbackReason?: string | null
-    rounds: Array<{ round: number; textPids: string[]; graphCandidatePids: string[]; graphAddedPids: string[] }>
+    rounds: Array<Record<string, unknown>>
   }
   citationAudit?: { matched: number; unmatched: string[]; valid: boolean }
   usage: { planner: Usage; reader: Usage }

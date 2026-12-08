@@ -642,6 +642,23 @@ def make_answer_runner(root: Path, planner_factory: Callable[[], Any] | None = N
             fallback_reason = "知识图谱不存在或因资料更新而过期，已回退到文本 IRCoT"
             retrieval_strategy = "ircot"
         graph_version = metadata.get("graphVersion") if graph_available else None
+        # Production intentionally runs without a local embedding model.  The
+        # old answer path nevertheless selected ``ircot_graph`` which starts
+        # with IRCoT's text retriever; on older deployments that caused a
+        # BGE model download before the graph walk was ever reached.  When a
+        # graph is available, make the web default an actual sparse graph
+        # retrieval: BM25 supplies lexical anchors/backfill and PPR supplies
+        # the relation expansion.  The resulting evidence then goes directly
+        # to the Reader.  Plain IRCoT remains an explicit, labelled control.
+        dense_disabled = os.getenv("KG_WEB_DISABLE_DENSE", "").casefold() in {"1", "true", "yes"}
+        dense_available = (workspace / "index" / "dense.npz").exists()
+        sparse_graph_mode = graph_available and (dense_disabled or not dense_available)
+        if retrieval_strategy == "ircot_graph" and sparse_graph_mode:
+            retrieval_strategy = "ppr_dual_fill"
+            fallback_reason = (
+                "本机未启用向量模型：已执行 BM25 锚定 + Personalized PageRank 图关系扩展，"
+                "并将图检索证据交给 Reader；未执行纯文本 IRCoT。"
+            )
         cfg = copy.deepcopy(DEFAULT)
         cfg.data_dir = str(workspace)
         cfg.retrieval.ircot_prompt = "v3"
@@ -670,15 +687,32 @@ def make_answer_runner(root: Path, planner_factory: Callable[[], Any] | None = N
             raise RuntimeError("workspace documents changed during retrieval; retry the question against the updated library")
         trace = list(getattr(pipe, "_last_plan_trace_by_config", {}).get(retrieval_strategy, []))
         graph_round_trace = list(getattr(pipe, "_last_graph_round_trace", []))
+        # PPR is a one-pass graph walk rather than a planner round.  Persist
+        # its concrete graph-derived evidence so the UI/result file can prove
+        # that this answer actually used the graph.
+        if retrieval_strategy == "ppr_dual_fill":
+            graph_pids: list[str] = []
+            for chunk_id in ranked:
+                pid = str(chunk_to_pid.get(chunk_id, ""))
+                if pid and pid not in graph_pids:
+                    graph_pids.append(pid)
+            graph_round_trace = [{
+                "round": 1,
+                "mode": "bm25_ppr_dual_fill",
+                "graphSeeds": int(getattr(pipe, "_last_ppr_nseeds", 0)),
+                "graphCandidatePids": list(getattr(pipe, "_last_ppr_candidate_pids", [])),
+                "finalCandidatePids": graph_pids,
+            }]
         graph_retrieval = {"requestedStrategy": requested_strategy,
                            "strategy": retrieval_strategy,
-                           "enabled": retrieval_strategy == "ircot_graph",
+                           "enabled": retrieval_strategy in {"ircot_graph", "ppr_dual_fill"},
                            "graphVersion": graph_version,
                            "fallbackReason": fallback_reason,
                            "rounds": graph_round_trace}
         progress("retrieval_complete", progress=50, plannerSteps=len(trace), candidates=len(ranked),
                  retrievalStrategy=retrieval_strategy,
-                 graphAddedPassages=sum(len(row.get("graphAddedPids", [])) for row in graph_round_trace))
+                 graphAddedPassages=sum(len(row.get("graphAddedPids", row.get("graphCandidatePids", [])))
+                                        for row in graph_round_trace))
 
         from . import context as context_mod
         offsets = {chunk["chunk_id"]: chunk.get("offset", 0) for chunk in chunks}

@@ -254,7 +254,7 @@ export function RagConsole() {
             <p>Planner 逐轮决定下一步搜索内容，TSFB Reader 根据 top-15 证据生成答案。开始前会展示模型与费用确认。</p>
             <label className="answer-retrieval-choice">答案检索方式
               <select value={answerStrategy} onChange={(event) => setAnswerStrategy(event.target.value)}>
-                <option value="auto">自动选择（有可用图时启用图增强）</option>
+                <option value="auto">自动选择（有图时强制 PPR 图检索）</option>
                 <option value="ircot">纯文本 IRCoT</option>
                 <option value="ircot_graph" disabled={!current?.hasGraph}>图增强 IRCoT{!current?.hasGraph ? '（图谱未就绪）' : ''}</option>
               </select>

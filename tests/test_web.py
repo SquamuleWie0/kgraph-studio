@@ -1206,6 +1206,9 @@ def test_answer_runner_returns_answer_citations_trace_usage_and_events(tmp_path,
 def test_answer_runner_uses_graph_assisted_ircot_when_graph_is_available(tmp_path, monkeypatch):
     workspace = _workspace(tmp_path)
     (workspace / "index" / "graph.json").write_text(json.dumps({"adjacency": {}}), encoding="utf-8")
+    # A dense artifact makes this the explicit dense-capable IRCoT-graph path;
+    # sparse production has its own PPR regression below.
+    (workspace / "index" / "dense.npz").touch()
     metadata = json.loads((workspace / "workspace.json").read_text(encoding="utf-8"))
     metadata["graphVersion"] = "v1"
     (workspace / "workspace.json").write_text(json.dumps(metadata), encoding="utf-8")
@@ -1335,7 +1338,10 @@ def test_uploaded_documents_build_graph_and_answer_through_graph_retrieval(tmp_p
     assert result["graphRetrieval"]["enabled"] is True
     assert result["graphRetrieval"]["graphVersion"] == manifest["id"]
     assert result["graphRetrieval"]["rounds"]
-    assert result["citations"][0]["pid"] == "u001-p0002"
+    assert result["graphRetrieval"]["strategy"] == "ppr_dual_fill"
+    assert "u001-p0002" in [citation["pid"] for citation in result["citations"]]
+    assert result["graphRetrieval"]["rounds"][0]["mode"] == "bm25_ppr_dual_fill"
+    assert result["graphRetrieval"]["rounds"][0]["graphCandidatePids"]
 
 
 def test_appending_documents_marks_existing_graph_stale(tmp_path, monkeypatch):

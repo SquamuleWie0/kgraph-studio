@@ -759,6 +759,11 @@ class Pipeline:
         self._last_ppr_top5 = float(sum(scores[:5])) if len(scores) else 0.0
         self._last_ppr_nseeds = len(seeds)
         ppr_chunks = self._ppr_top(idxs, scores)
+        # Web answer jobs persist this separately from the final filled list:
+        # the latter also contains BM25 backfill, while this list is evidence
+        # that the PPR walk itself contributed graph-derived passages.
+        self._last_ppr_candidate_pids = list(dict.fromkeys(
+            self.chunk_to_pid[cid] for cid in ppr_chunks if cid in self.chunk_to_pid))
         out = {"ppr": ppr_chunks}
         out["hybrid+ppr"] = [cid for cid, _ in rrf([fused_ids, ppr_chunks], k=cfg.retrieval.rrf_k,
                                                    weights=[1.0, 1.0])]
