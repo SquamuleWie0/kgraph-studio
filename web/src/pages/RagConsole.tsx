@@ -151,7 +151,7 @@ export function RagConsole() {
       </section>
 
       <section className="simple-steps query-steps">
-        <div className="simple-step active"><b>1</b><span><strong>选择资料库</strong><small>{current?.hasGraph ? '知识图谱已就绪，可进行图检索' : current?.source === 'user' ? '资料已就绪，可进行关键词检索' : '正在使用论文示例测试集'}</small></span></div>
+        <div className="simple-step active"><b>1</b><span><strong>选择资料库</strong><small>{current?.hasGraph ? '知识图谱已就绪：点击下方按钮即执行 PPR 图检索' : current?.source === 'user' ? '资料已就绪，可进行关键词检索' : '正在使用论文示例测试集'}</small></span></div>
         <div className="simple-step"><b>2</b><span><strong>输入问题</strong><small>系统会在资料中查找最相关的内容</small></span></div>
         <div className="simple-step"><b>3</b><span><strong>核对原文</strong><small>结果保留来源，便于检查是否可靠</small></span></div>
       </section>
@@ -176,7 +176,7 @@ export function RagConsole() {
         <div className="query-input-row">
           <Search size={20} />
           <textarea value={query} onChange={(event) => setQuery(event.target.value)} rows={2} aria-label="输入问题" placeholder="输入你想从资料中查找的问题" />
-          <button className="primary-action" disabled={loading}>{loading ? <TimerReset className="spin" /> : <Search />}开始查找</button>
+          <button className="primary-action" disabled={loading}>{loading ? <TimerReset className="spin" /> : <Search />}{current?.hasGraph ? '开始图检索' : '开始关键词检索'}</button>
         </div>
         <details className="advanced-options">
           <summary><Settings2 size={15} />高级设置</summary>
