@@ -105,6 +105,19 @@ button { cursor: pointer; }
 .control-rail { border-right: 1px solid var(--line); overflow-y: auto; }
 .inspector, .answer-rail { border-left: 1px solid var(--line); }
 .inspector { min-height: 0; overflow-y: auto; }
+@media (min-width: 1101px) {
+  /* Keep provenance visible while a wide graph is explored or the page scrolls. */
+  .kg-workbench > .inspector {
+    position: sticky;
+    top: 12px;
+    align-self: start;
+    height: calc(min(84vh, 1100px) - 2px);
+    max-height: calc(100vh - 24px);
+  }
+  .kg-workbench.reader-mode > .inspector {
+    height: calc(100vh - 136px);
+  }
+}
 .rail-title, .stage-toolbar, .panel-heading, .monitor-heading { display: flex; justify-content: space-between; align-items: center; }
 .rail-title { font-size: 17px; font-weight: 800; margin-bottom: 14px; }
 .icon-button { border: 1px solid var(--line); background: #fff; width: 36px; height: 36px; display: grid; place-items: center; border-radius: 4px; color: var(--muted); }
